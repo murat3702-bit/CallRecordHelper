@@ -7,9 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Environment
@@ -17,18 +15,15 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 
 class HelperRecordingService : Service() {
 
     private val isRecording = AtomicBoolean(false)
-    private var recordThread: Thread? = null
-    private var audioRecord: AudioRecord? = null
+    private var mediaRecorder: MediaRecorder? = null
     private var currentTempFile: File? = null
     private var currentNumber: String = ""
 
@@ -54,104 +49,79 @@ class HelperRecordingService : Service() {
     }
 
     private fun startCapture() {
-        val sampleRate = 44100
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        if (minBuf <= 0) return
+        val cacheDir = File(cacheDir, "helper_recordings").apply { mkdirs() }
+        val tempFile = File(cacheDir, "tmp_${System.currentTimeMillis()}.m4a")
 
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.CAMCORDER,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.CAMCORDER
         )
 
-        var recorder: AudioRecord? = null
+        var startedRecorder: MediaRecorder? = null
         for (src in sources) {
+            val recorder = createRecorder()
             try {
-                val candidate = AudioRecord(src, sampleRate, channelConfig, audioFormat, minBuf * 2)
-                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    recorder = candidate
-                    break
-                } else {
-                    candidate.release()
-                }
-            } catch (_: SecurityException) {
-            } catch (_: IllegalArgumentException) {
-            }
-        }
-
-        val activeRecorder = recorder ?: return
-        val cacheDir = File(cacheDir, "helper_recordings").apply { mkdirs() }
-        val tempFile = File(cacheDir, "tmp_${System.currentTimeMillis()}.pcm")
-
-        audioRecord = activeRecorder
-        currentTempFile = tempFile
-        isRecording.set(true)
-
-        try {
-            activeRecorder.startRecording()
-        } catch (_: IllegalStateException) {
-            isRecording.set(false)
-            activeRecorder.release()
-            audioRecord = null
-            tempFile.delete()
-            return
-        }
-
-        recordThread = Thread({
-            val buffer = ShortArray(minBuf / 2)
-            var peakAmp = 0
-            try {
-                FileOutputStream(tempFile).use { out ->
-                    while (isRecording.get()) {
-                        val read = activeRecorder.read(buffer, 0, buffer.size)
-                        if (read > 0) {
-                            val bytes = ByteArray(read * 2)
-                            for (i in 0 until read) {
-                                val sample = buffer[i].toInt()
-                                val mag = if (sample == Int.MIN_VALUE) 32767 else abs(sample)
-                                if (mag > peakAmp) peakAmp = mag
-                                bytes[i * 2] = (sample and 0xFF).toByte()
-                                bytes[i * 2 + 1] = ((sample ushr 8) and 0xFF).toByte()
-                            }
-                            out.write(bytes)
-                        }
-                    }
-                }
+                recorder.setAudioSource(src)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioSamplingRate(44100)
+                recorder.setAudioEncodingBitRate(64000)
+                recorder.setAudioChannels(1)
+                recorder.setOutputFile(tempFile.absolutePath)
+                recorder.prepare()
+                recorder.start()
+                startedRecorder = recorder
+                break
             } catch (_: Exception) {
-            } finally {
-                finalizeFile(tempFile, peakAmp)
+                try {
+                    recorder.reset()
+                    recorder.release()
+                } catch (_: Exception) {
+                }
             }
-        }, "HelperAudioCaptureThread").apply {
-            isDaemon = true
-            start()
+        }
+
+        if (startedRecorder != null) {
+            mediaRecorder = startedRecorder
+            currentTempFile = tempFile
+            isRecording.set(true)
+        } else {
+            tempFile.delete()
+        }
+    }
+
+    private fun createRecorder(): MediaRecorder {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(this)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
         }
     }
 
     private fun stopCaptureAndSave() {
+        val activeRecorder = mediaRecorder
+        mediaRecorder = null
         isRecording.set(false)
-        try {
-            recordThread?.join(1500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        recordThread = null
 
-        try {
-            audioRecord?.apply {
-                if (recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    stop()
+        if (activeRecorder != null) {
+            try {
+                activeRecorder.stop()
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    activeRecorder.reset()
+                    activeRecorder.release()
+                } catch (_: Exception) {
                 }
-                release()
             }
-        } catch (_: Exception) {
         }
-        audioRecord = null
-    }
 
-    private fun finalizeFile(tempFile: File, peakAmp: Int) {
+        val tempFile = currentTempFile ?: return
+        currentTempFile = null
+
         if (!tempFile.exists()) return
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -165,7 +135,7 @@ class HelperRecordingService : Service() {
                 "CallRecordHelper"
             ).apply { mkdirs() }
 
-            val target = File(outDir, "rec_${stamp}_${cleanNum}_m${mode}_s${speaker}_amp${peakAmp}.pcm")
+            val target = File(outDir, "rec_${stamp}_${cleanNum}_m${mode}_s${speaker}.m4a")
             if (tempFile.length() > 0L) {
                 if (!tempFile.renameTo(target)) {
                     tempFile.copyTo(target, overwrite = true)
@@ -176,8 +146,6 @@ class HelperRecordingService : Service() {
             }
         } catch (_: Exception) {
             tempFile.delete()
-        } finally {
-            if (currentTempFile === tempFile) currentTempFile = null
         }
     }
 
