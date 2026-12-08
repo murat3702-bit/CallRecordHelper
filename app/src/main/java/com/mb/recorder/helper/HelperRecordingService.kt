@@ -54,7 +54,7 @@ class HelperRecordingService : Service() {
     }
 
     private fun startCapture() {
-        val sampleRate = 16000
+        val sampleRate = 44100
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val audioFormat = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
